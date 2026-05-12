@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""
+honeypot.py — Simple Multi-Service Honeypot
+============================================
+Simulates SSH, HTTP, and FTP services to detect and log unauthorized access attempts.
+
+For EDUCATIONAL and AUTHORIZED USE ONLY.
+Deploy only on systems you own or have explicit permission to monitor.
+"""
+
+import socket
+import threading
+import logging
+import json
+import os
+import datetime
+import signal
+import sys
+from typing import Optional
+
+CONFIG = {
+    "ssh_port":   2222,   # Fake SSH  (real SSH is 22 — use non-privileged port for testing)
+    "http_port":  8080,   # Fake HTTP (real HTTP is 80)
+    "ftp_port":   2121,   # Fake FTP  (real FTP is 21)
+    "log_file":   "honeypot.log",
+    "json_log":   "honeypot_events.json",
+    "max_conn":   5,      # Max simultaneous connections per service
+    "timeout":    10,     # Socket timeout in seconds
+}
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler(CONFIG["log_file"]),
+        logging.StreamHandler(sys.stdout),
+    ],
+)
+logger = logging.getLogger("honeypot")
+
+
+def log_event(service: str, ip: str, port: int, data: str, extra: Optional[dict] = None):
+    """Append a structured JSON event to the event log."""
+    event = {
+        "timestamp": datetime.datetime.utcnow().isoformat() + "Z",
+        "service":   service,
+        "src_ip":    ip,
+        "src_port":  port,
+        "data":      data[:500],  # cap payload length
+    }
+    if extra:
+        event.update(extra)
+
+    logger.warning(f"[{service}] Connection from {ip}:{port} | Data: {data[:100]}")
+
+    with open(CONFIG["json_log"], "a") as f:
+        f.write(json.dumps(event) + "\n")
+
+def handle_ssh(conn: socket.socket, addr: tuple):
+    ip, port = addr
+    try:
+        conn.settimeout(CONFIG["timeout"])
+        # Send a realistic-looking SSH banner
+        conn.send(b"SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6\r\n")
+        data = conn.recv(1024).decode(errors="replace").strip()
+        log_event("SSH", ip, port, data, {"banner_sent": True})
+        conn.send(b"Permission denied (publickey,password).\r\n")
+    except Exception as e:
+        logger.debug(f"[SSH] Error with {ip}: {e}")
+    finally:
+        conn.close()
+
+
+FAKE_HTTP_RESPONSE = """\
+HTTP/1.1 200 OK\r
+Content-Type: text/html\r
+Server: Apache/2.4.41 (Ubuntu)\r
+\r
+<html><body><h1>Admin Login</h1>
+<form method='POST'>
+  Username: <input name='user'><br>
+  Password: <input name='pass' type='password'><br>
+  <input type='submit' value='Login'>
+</form></body></html>
+"""
+
+def handle_http(conn: socket.socket, addr: tuple):
+    ip, port = addr
+    try:
+        conn.settimeout(CONFIG["timeout"])
+        data = conn.recv(4096).decode(errors="replace").strip()
+        if data:
+            first_line = data.split("\n")[0]
+            log_event("HTTP", ip, port, data, {"request": first_line})
+        conn.send(FAKE_HTTP_RESPONSE.encode())
+    except Exception as e:
+        logger.debug(f"[HTTP] Error with {ip}: {e}")
+    finally:
+        conn.close()
+
+def handle_ftp(conn: socket.socket, addr: tuple):
+    ip, port = addr
+    captured = {}
+    try:
+        conn.settimeout(CONFIG["timeout"])
+        conn.send(b"220 FTP Server Ready\r\n")
+
+        while True:
+            data = conn.recv(1024).decode(errors="replace").strip()
+            if not data:
+                break
+
+            cmd = data.split()[0].upper() if data.split() else ""
+
+            if cmd == "USER":
+                captured["username"] = data[5:].strip()
+                conn.send(b"331 Password required\r\n")
+            elif cmd == "PASS":
+                captured["password"] = data[5:].strip()
+                log_event("FTP", ip, port, data, {"credentials": captured})
+                conn.send(b"530 Login incorrect\r\n")
+                break
+            elif cmd == "QUIT":
+                conn.send(b"221 Goodbye\r\n")
+                break
+            else:
+                conn.send(b"500 Unknown command\r\n")
+
+    except Exception as e:
+        logger.debug(f"[FTP] Error with {ip}: {e}")
+    finally:
+        conn.close()
+
+
+shutdown_event = threading.Event()
+
+def start_listener(port: int, handler, service_name: str):
+    """Bind a port and dispatch connections to handler in new threads."""
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+    try:
+        server.bind(("0.0.0.0", port))
+    except PermissionError:
+        logger.error(f"[{service_name}] Permission denied on port {port}. Try a port >1024 or run with sudo.")
+        return
+    except OSError as e:
+        logger.error(f"[{service_name}] Cannot bind port {port}: {e}")
+        return
+
+    server.listen(CONFIG["max_conn"])
+    logger.info(f"[{service_name}] Honeypot listening on port {port}")
+    server.settimeout(1.0)
+
+    while not shutdown_event.is_set():
+        try:
+            conn, addr = server.accept()
+            t = threading.Thread(target=handler, args=(conn, addr), daemon=True)
+            t.start()
+        except socket.timeout:
+            continue
+        except Exception as e:
+            if not shutdown_event.is_set():
+                logger.error(f"[{service_name}] Listener error: {e}")
+
+    server.close()
+    logger.info(f"[{service_name}] Listener stopped.")
+
+def generate_report():
+    """Print a summary of captured events from the JSON log."""
+    if not os.path.exists(CONFIG["json_log"]):
+        print("No events logged yet.")
+        return
+
+    events = []
+    with open(CONFIG["json_log"]) as f:
+        for line in f:
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+
+    if not events:
+        print("No events found.")
+        return
+
+    print(f"\n{'='*50}")
+    print(f"  HONEYPOT REPORT — {len(events)} events captured")
+    print(f"{'='*50}")
+
+    by_service = {}
+    by_ip = {}
+    for e in events:
+        by_service[e["service"]] = by_service.get(e["service"], 0) + 1
+        by_ip[e["src_ip"]] = by_ip.get(e["src_ip"], 0) + 1
+
+    print("\n[By Service]")
+    for svc, count in sorted(by_service.items()):
+        print(f"  {svc:<10} {count} attempts")
+
+    print("\n[Top Attacker IPs]")
+    for ip, count in sorted(by_ip.items(), key=lambda x: -x[1])[:10]:
+        print(f"  {ip:<20} {count} attempts")
+
+    print(f"\n[Latest 5 Events]")
+    for e in events[-5:]:
+        print(f"  {e['timestamp']} | {e['service']} | {e['src_ip']} | {e.get('data','')[:60]}")
+
+    print(f"\nFull logs : {CONFIG['log_file']}")
+    print(f"JSON log  : {CONFIG['json_log']}\n")
+
+
+def handle_signal(sig, frame):
+    logger.info("Shutting down honeypot...")
+    shutdown_event.set()
+
+signal.signal(signal.SIGINT, handle_signal)
+signal.signal(signal.SIGTERM, handle_signal)
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "report":
+        generate_report()
+        return
+
+    logger.info("Starting Honeypot — press Ctrl+C to stop")
+    logger.info(f"Logs: {CONFIG['log_file']} | Events: {CONFIG['json_log']}")
+
+    services = [
+        (CONFIG["ssh_port"],  handle_ssh,  "SSH"),
+        (CONFIG["http_port"], handle_http, "HTTP"),
+        (CONFIG["ftp_port"],  handle_ftp,  "FTP"),
+    ]
+
+    threads = []
+    for port, handler, name in services:
+        t = threading.Thread(target=start_listener, args=(port, handler, name), daemon=True)
+        t.start()
+        threads.append(t)
+
+    shutdown_event.wait()
+    logger.info("Stopped. Run with 'report' argument to see summary.")
+    generate_report()
+
+
+if __name__ == "__main__":
+    main()
