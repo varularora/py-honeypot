@@ -173,7 +173,7 @@ SOC Manager | Cybersecurity Professional | Singapore
 MSc Applied Cyber Security — Queen's University Belfast
 CEH | CompTIA PenTest+
 
-📧 varularorasg@gmail.com · 📱 +65 8136 6262
+📧 varularorasg@gmail.com · 📱
 🔗 [LinkedIn](#) · [GitHub](#)
 
-> *6+ years of experience across SOC leadership, incident response, DDoS mitigation, WAF management, and threat intelligence — at Thales Imperva (Singapore), Imperva (UK), and Nihon Cyber Defence (Japan).*
+> *6+ years of experience across SOC leadership, incident response, DDoS mitigation, WAF management, and threat intelligence — at Thales Imperva (Singapore), Imperva (UK),*
